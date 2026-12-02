@@ -28,6 +28,24 @@ namespace JobSniper.Plugins
         public string JobText { get; set; } = "";
     }
 
+    public class OpenCvRequest
+    {
+        public string CvId { get; set; } = "";
+        public string Mode { get; set; } = "select";
+        public string Url { get; set; } = "";
+        public string Company { get; set; } = "";
+        public string Title { get; set; } = "";
+    }
+
+    public class ExportCvPdfRequest
+    {
+        public string CvId { get; set; } = "";
+        public string Url { get; set; } = "";
+        public string Company { get; set; } = "";
+        public string Title { get; set; } = "";
+        public string JobText { get; set; } = "";
+    }
+
     public class BrowserBridge
     {
         public Action<string>? OnLogRequested;
@@ -40,14 +58,15 @@ namespace JobSniper.Plugins
         // Legacy + V2 delegates
         public Func<string, object>? OnCheckUrl;
         public Func<string, string, string, object>? OnCheckUrlV2;
-        public Action<string, string>? OnSaveEvaluation;
-        public Action<string>? OnDeleteEvaluation;
+        public Func<string, string, object>? OnSaveEvaluation;
+        public Func<string, object>? OnDeleteEvaluation;
         public Func<string, string, object>? OnLocalEvaluationRequested;
         public Func<string, string, string, string, object>? OnDataReceivedAsync;
 
         // New Lean Workflow delegates
         public Func<LogApplicationRequest, object>? OnLogApplication;
-        public Func<string, string, object>? OnOpenCv;
+        public Func<OpenCvRequest, object>? OnOpenCv;
+        public Func<ExportCvPdfRequest, object>? OnExportCvPdf;
         public Func<string, string, string, object>? OnOpenArchive;
 
         public BrowserBridge(int port = 55055)
@@ -206,18 +225,48 @@ namespace JobSniper.Plugins
                     // ROUTA 3: Otevřít složku / označit PDF soubor nebo zkopírovat cestu CV
                     else if (absolutePath.EndsWith("/open-cv"))
                     {
-                        string cvId = GetJsonString(root, "cvId");
                         string mode = GetJsonString(root, "mode");
                         if (string.IsNullOrWhiteSpace(mode)) mode = "select";
 
+                        var req = new OpenCvRequest
+                        {
+                            CvId = GetJsonString(root, "cvId"),
+                            Mode = mode,
+                            Url = GetJsonString(root, "url"),
+                            Company = GetJsonString(root, "company"),
+                            Title = GetJsonString(root, "title")
+                        };
+
                         if (OnOpenCv != null)
                         {
-                            object result = OnOpenCv.Invoke(cvId, mode);
+                            object result = OnOpenCv.Invoke(req);
                             SendObjectWithStatus(response, result);
                         }
                         else
                         {
                             SendJsonResponse(response, 500, "{\"success\":false,\"message\":\"OpenCv handler není připojen.\"}");
+                        }
+                    }
+                    // ROUTA 3b: Export vybraného nebo upraveného CV do klikatelného PDF ve složce firmy/pozice
+                    else if (absolutePath.EndsWith("/export-cv-pdf"))
+                    {
+                        var req = new ExportCvPdfRequest
+                        {
+                            CvId = GetJsonString(root, "cvId"),
+                            Url = GetJsonString(root, "url"),
+                            Company = GetJsonString(root, "company"),
+                            Title = GetJsonString(root, "title"),
+                            JobText = GetJsonString(root, "jobText")
+                        };
+
+                        if (OnExportCvPdf != null)
+                        {
+                            object result = OnExportCvPdf.Invoke(req);
+                            SendObjectWithStatus(response, result);
+                        }
+                        else
+                        {
+                            SendJsonResponse(response, 500, "{\"success\":false,\"message\":\"ExportCvPdf handler není připojen.\"}");
                         }
                     }
                     // ROUTA 4: Uložení AI Hodnocení
@@ -226,16 +275,30 @@ namespace JobSniper.Plugins
                         string url = GetJsonString(root, "url");
                         string evalText = GetJsonString(root, "evaluationText");
 
-                        OnSaveEvaluation?.Invoke(url, evalText);
-                        SendJsonResponse(response, 200, "{\"success\":true,\"status\":\"success\"}");
+                        if (OnSaveEvaluation != null)
+                        {
+                            object result = OnSaveEvaluation.Invoke(url, evalText);
+                            SendObjectWithStatus(response, result);
+                        }
+                        else
+                        {
+                            SendJsonResponse(response, 500, "{\"success\":false,\"message\":\"SaveEvaluation handler není připojen.\"}");
+                        }
                     }
                     // ROUTA 5: Smazání AI Hodnocení
                     else if (absolutePath.EndsWith("/delete-eval"))
                     {
                         string url = GetJsonString(root, "url");
 
-                        OnDeleteEvaluation?.Invoke(url);
-                        SendJsonResponse(response, 200, "{\"success\":true,\"status\":\"success\"}");
+                        if (OnDeleteEvaluation != null)
+                        {
+                            object result = OnDeleteEvaluation.Invoke(url);
+                            SendObjectWithStatus(response, result);
+                        }
+                        else
+                        {
+                            SendJsonResponse(response, 500, "{\"success\":false,\"message\":\"DeleteEvaluation handler není připojen.\"}");
+                        }
                     }
                     // ROUTA 6: Spuštění lokálního AI (LM Studio)
                     else if (absolutePath.EndsWith("/local-eval"))

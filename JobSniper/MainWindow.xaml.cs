@@ -231,6 +231,159 @@ namespace JobSniper
             }
         }
         
+        private static readonly HashSet<string> TrackingQueryParams = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "rps", "impressionId", "searchId", "cbToken", "fbclid", "gclid", "msclkid",
+            "ref", "source", "ep", "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content"
+        };
+
+        private static string CleanJobUrl(string? rawUrl)
+        {
+            if (string.IsNullOrWhiteSpace(rawUrl)) return "";
+
+            string noHash = rawUrl.Split('#')[0].Trim();
+            if (!Uri.TryCreate(noHash, UriKind.Absolute, out var uri))
+                return noHash;
+
+            string basePath = uri.GetLeftPart(UriPartial.Path);
+
+            // Standard jobs.cz detail URLs (/rpd/<id>/ or /pd/<id>/) never need query params
+            bool isJobsCzHost = uri.Host.Equals("jobs.cz", StringComparison.OrdinalIgnoreCase) ||
+                                uri.Host.EndsWith(".jobs.cz", StringComparison.OrdinalIgnoreCase);
+
+            if (isJobsCzHost && Regex.IsMatch(uri.AbsolutePath, @"^/(?:r?pd)/\d+/?$", RegexOptions.IgnoreCase))
+            {
+                return basePath;
+            }
+
+            if (string.IsNullOrEmpty(uri.Query) || uri.Query == "?")
+                return basePath;
+
+            var keptParams = new List<string>();
+            foreach (string part in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int eqIdx = part.IndexOf('=');
+                string key = eqIdx >= 0 ? part.Substring(0, eqIdx) : part;
+                string decodedKey = Uri.UnescapeDataString(key);
+
+                if (TrackingQueryParams.Contains(decodedKey) ||
+                    decodedKey.StartsWith("utm_", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                keptParams.Add(part);
+            }
+
+            return keptParams.Count > 0
+                ? $"{basePath}?{string.Join("&", keptParams)}"
+                : basePath;
+        }
+
+        private static string? ExtractJobsCzAdId(string? rawUrl)
+        {
+            if (string.IsNullOrWhiteSpace(rawUrl)) return null;
+
+            string noHash = rawUrl.Split('#')[0].Trim();
+            if (!Uri.TryCreate(noHash, UriKind.Absolute, out var uri))
+                return null;
+
+            bool isJobsCzHost = uri.Host.Equals("jobs.cz", StringComparison.OrdinalIgnoreCase) ||
+                                uri.Host.EndsWith(".jobs.cz", StringComparison.OrdinalIgnoreCase);
+            if (!isJobsCzHost) return null;
+
+            var pathMatch = Regex.Match(uri.AbsolutePath, @"/(?:r?pd|share|detail-pozice)/(\d{6,})(?:/|$)", RegexOptions.IgnoreCase);
+            if (pathMatch.Success)
+                return pathMatch.Groups[1].Value;
+
+            var queryMatch = Regex.Match(uri.Query, @"(?:^|[?&])(?:id|jobAdId)=(\d{6,})(?:&|$)", RegexOptions.IgnoreCase);
+            if (queryMatch.Success)
+                return queryMatch.Groups[1].Value;
+
+            return null;
+        }
+
+        private static string NormalizeUrlForComparison(string? rawUrl)
+        {
+            string cleaned = CleanJobUrl(rawUrl);
+            if (string.IsNullOrEmpty(cleaned)) return "";
+
+            if (!Uri.TryCreate(cleaned, UriKind.Absolute, out var uri))
+                return cleaned.TrimEnd('/').ToLowerInvariant();
+
+            string host = uri.Host.ToLowerInvariant();
+            if (host.StartsWith("www.")) host = host.Substring(4);
+
+            string path = uri.AbsolutePath.TrimEnd('/');
+            string query = uri.Query;
+            return $"{host}{path}{query}".ToLowerInvariant();
+        }
+
+        private static bool IsSafeUrlQueryPrefix(string candidate, string prefix)
+        {
+            if (string.IsNullOrEmpty(candidate) || string.IsNullOrEmpty(prefix)) return false;
+            string c = candidate.TrimEnd('/');
+            string p = prefix.TrimEnd('/');
+            if (c.Equals(p, StringComparison.OrdinalIgnoreCase)) return true;
+            if (!c.StartsWith(p, StringComparison.OrdinalIgnoreCase)) return false;
+
+            char nextChar = c[p.Length];
+            return nextChar == '?' || nextChar == '&';
+        }
+
+        private JobOffer? FindJobByUrl(string? rawUrl)
+        {
+            if (string.IsNullOrWhiteSpace(rawUrl)) return null;
+
+            string normIncoming = NormalizeUrlForComparison(rawUrl);
+            string cleanIncoming = CleanJobUrl(rawUrl);
+
+            // 1. Exact normalized match (handles tracking params like &rps=0&impressionId=, www., trailing slash)
+            var exactMatch = DatabaseOfJobs.FirstOrDefault(job =>
+                (!string.IsNullOrWhiteSpace(job.PairingUrl) && NormalizeUrlForComparison(job.PairingUrl) == normIncoming) ||
+                (!string.IsNullOrWhiteSpace(job.Url) && NormalizeUrlForComparison(job.Url) == normIncoming));
+
+            if (exactMatch != null) return exactMatch;
+
+            // 2. Jobs.cz cross-subdomain Job Ad ID auto-match (e.g. www.jobs.cz/rpd/2001567111/ <-> aaaauto.jobs.cz/detail-pozice?r=detail&id=2001567111)
+            string? incomingJobsCzId = ExtractJobsCzAdId(rawUrl);
+            if (!string.IsNullOrEmpty(incomingJobsCzId))
+            {
+                var jobsCzMatch = DatabaseOfJobs.FirstOrDefault(job =>
+                    ExtractJobsCzAdId(job.PairingUrl) == incomingJobsCzId ||
+                    ExtractJobsCzAdId(job.Url) == incomingJobsCzId);
+
+                if (jobsCzMatch != null) return jobsCzMatch;
+            }
+
+            // 3. Safe query-extension match (e.g. manually entered PairingUrl with/without extra query params, never crossing different jobs.cz IDs)
+            return DatabaseOfJobs.FirstOrDefault(job =>
+            {
+                string? jobIdFromUrl = ExtractJobsCzAdId(job.PairingUrl) ?? ExtractJobsCzAdId(job.Url);
+                if (!string.IsNullOrEmpty(incomingJobsCzId) && !string.IsNullOrEmpty(jobIdFromUrl) &&
+                    !incomingJobsCzId.Equals(jobIdFromUrl, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+
+                string cleanPairing = CleanJobUrl(job.PairingUrl);
+                if (!string.IsNullOrEmpty(cleanPairing) &&
+                    (IsSafeUrlQueryPrefix(cleanIncoming, cleanPairing) || IsSafeUrlQueryPrefix(cleanPairing, cleanIncoming)))
+                {
+                    return true;
+                }
+
+                string cleanJobUrl = CleanJobUrl(job.Url);
+                if (!string.IsNullOrEmpty(cleanJobUrl) &&
+                    (IsSafeUrlQueryPrefix(cleanIncoming, cleanJobUrl) || IsSafeUrlQueryPrefix(cleanJobUrl, cleanIncoming)))
+                {
+                    return true;
+                }
+
+                return false;
+            });
+        }
+
         private async Task RunLocalAiWorkflowAsync(string jobUrl, string jobDescription)
         {
             try
@@ -270,12 +423,10 @@ namespace JobSniper
                 {
                     if (string.IsNullOrWhiteSpace(result.JobUrl)) return;
 
-                    string safeUrl = result.JobUrl.Split('#')[0];
+                    string safeUrl = CleanJobUrl(result.JobUrl);
                     Debug.WriteLine($"Pipeline completed for URL: {safeUrl} with evaluation: {result.FinalEvaluation}");
 
-                    var existingJob = DatabaseOfJobs.FirstOrDefault(job =>
-                        (job.PairingUrl != null && job.PairingUrl.StartsWith(safeUrl)) ||
-                        (job.Url != null && job.Url.StartsWith(safeUrl)));
+                    var existingJob = FindJobByUrl(safeUrl);
 
                     if (existingJob != null)
                     {
@@ -327,20 +478,15 @@ namespace JobSniper
             // 1. LOKÁLNÍ AI (LM STUDIO)
             _browserBridge.OnLocalEvaluationRequested = (url, text) =>
             {
-                string safeUrl = url.Split('#')[0];
+                string safeUrl = CleanJobUrl(url);
 
-                var existingJob = Application.Current.Dispatcher.Invoke(() =>
-                {
-                    return DatabaseOfJobs.FirstOrDefault(job =>
-                        (job.PairingUrl != null && job.PairingUrl.Contains(safeUrl)) ||
-                        (job.Url != null && job.Url.Contains(safeUrl)));
-                });
+                var existingJob = Application.Current.Dispatcher.Invoke(() => FindJobByUrl(safeUrl));
 
                 if (existingJob == null)
                 {
                     Application.Current.Dispatcher.Invoke(() => LogToConsole($"errorno 1"));
                     Application.Current.Dispatcher.Invoke(() => LogToConsole($"[Local AI Rejected] Job offer not found in DB. Please set its 'Pairing URL' to: {safeUrl}"));
-                    return new { success = false, message = "Not found in DB. Check 'Pairing URL'." };
+                    return new { success = false, notFound = true, suggestedPairingUrl = safeUrl, message = "Inzerát nebyl v databázi nalezen! Zkontroluj 'Pairing URL'." };
                 }
                 _ = RunLocalAiWorkflowAsync(existingJob.Url, text);
 
@@ -360,14 +506,9 @@ namespace JobSniper
 
                 companyName = companyName?.Trim();
                 jobTitle = jobTitle?.Trim();
-                string safeUrl = url.Split('#')[0];
+                string safeUrl = CleanJobUrl(url);
 
-                var existingOffer = Application.Current.Dispatcher.Invoke(() =>
-                {
-                    return DatabaseOfJobs.FirstOrDefault(job =>
-                        (job.PairingUrl != null && job.PairingUrl.Contains(safeUrl)) ||
-                        (job.Url != null && job.Url.Contains(safeUrl)));
-                });
+                var existingOffer = Application.Current.Dispatcher.Invoke(() => FindJobByUrl(safeUrl));
 
                 Application.Current.Dispatcher.Invoke(() =>
                 {
@@ -402,11 +543,23 @@ namespace JobSniper
                     jobTitle = string.IsNullOrWhiteSpace(jobTitle) ? "Neznámá pozice" : jobTitle;
                     text = text ?? string.Empty;
 
+                    // Sjednotíme název firmy s CRM (PrimaryName), aby "CV na míru" i "Export PDF" mířily do stejné složky
+                    CompanyProfile? matchedCrm = null;
+                    if (!string.IsNullOrWhiteSpace(existingOffer?.CrmCompanyId) && existingOffer.CrmCompanyId != "NONE")
+                        matchedCrm = CrmProfiles.FirstOrDefault(p => p.CrmId == existingOffer.CrmCompanyId);
+                    if (matchedCrm == null && !companyName.Equals("Neznámá firma", StringComparison.OrdinalIgnoreCase))
+                        matchedCrm = CrmProfiles.FirstOrDefault(p => p.Aliases != null && p.Aliases.Any(a => IsCompanyMatch(a, companyName)));
+                    if (matchedCrm != null && !string.IsNullOrWhiteSpace(matchedCrm.PrimaryName))
+                        companyName = matchedCrm.PrimaryName;
+
+                    string actionFragment = url.Contains('#') ? url.Substring(url.IndexOf('#')) : "";
+                    string cleanActionUrl = safeUrl + actionFragment;
+
                     LogToConsole($"[Browser] Akce pro pozici: {jobTitle} ({companyName})");
 
                     foreach (var plugin in _webPlugins)
                     {
-                        plugin.Execute(url, text, companyName, jobTitle);
+                        plugin.Execute(cleanActionUrl, text, companyName, jobTitle);
                     }
                 });
 
@@ -421,18 +574,14 @@ namespace JobSniper
             // 3. KONTROLA URL + CRM RADAR + DOSTUPNÁ CV (V2)
             _browserBridge.OnCheckUrlV2 = (url, browserCompany, browserTitle) =>
             {
-                string safeUrl = string.IsNullOrWhiteSpace(url) ? "" : url.Split('#')[0].Trim();
+                string safeUrl = CleanJobUrl(url);
                 int phase = string.IsNullOrWhiteSpace(safeUrl) ? 0 : privateAiWorkflow.GetWorkflowState(safeUrl);
                 var availableCvs = privateAiWorkflow.GetAvailableCvs();
                 string activeCvDir = privateAiWorkflow.ResolveActiveCvDir();
 
                 return Application.Current.Dispatcher.Invoke<object>(() =>
                 {
-                    JobOffer? existingJob = string.IsNullOrWhiteSpace(safeUrl)
-                        ? null
-                        : DatabaseOfJobs.FirstOrDefault(job =>
-                            (!string.IsNullOrWhiteSpace(job.PairingUrl) && job.PairingUrl.StartsWith(safeUrl, StringComparison.OrdinalIgnoreCase)) ||
-                            (!string.IsNullOrWhiteSpace(job.Url) && job.Url.StartsWith(safeUrl, StringComparison.OrdinalIgnoreCase)));
+                    JobOffer? existingJob = FindJobByUrl(safeUrl);
 
                     bool hasText = false;
                     string evalText = "";
@@ -473,9 +622,13 @@ namespace JobSniper
 
                     if (!string.IsNullOrWhiteSpace(crmHistory))
                     {
+                        string? jobsCzId = ExtractJobsCzAdId(safeUrl) ?? ExtractJobsCzAdId(existingJob?.Url);
+                        string existingCleanUrl = CleanJobUrl(existingJob?.Url);
                         var lines = crmHistory.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
                         string? matchLine = lines.FirstOrDefault(l =>
                             (!string.IsNullOrWhiteSpace(safeUrl) && l.Contains(safeUrl, StringComparison.OrdinalIgnoreCase)) ||
+                            (!string.IsNullOrWhiteSpace(existingCleanUrl) && l.Contains(existingCleanUrl, StringComparison.OrdinalIgnoreCase)) ||
+                            (!string.IsNullOrWhiteSpace(jobsCzId) && l.Contains(jobsCzId, StringComparison.OrdinalIgnoreCase)) ||
                             (!string.IsNullOrWhiteSpace(effectiveTitle) && l.Contains($"Odpovězeno na: {effectiveTitle}", StringComparison.OrdinalIgnoreCase)));
 
                         if (matchLine != null)
@@ -487,11 +640,19 @@ namespace JobSniper
 
                     string? archiveDir = string.IsNullOrWhiteSpace(safeUrl)
                         ? null
-                        : privateAiWorkflow.FindFolderForJob(safeUrl, effectiveCompany, effectiveTitle);
+                        : privateAiWorkflow.FindFolderForJob(safeUrl, crmProfile?.PrimaryName ?? effectiveCompany, effectiveTitle)
+                          ?? privateAiWorkflow.FindFolderForJob(safeUrl, effectiveCompany, effectiveTitle)
+                          ?? (!string.IsNullOrWhiteSpace(existingJob?.Url)
+                              ? privateAiWorkflow.FindFolderForJob(CleanJobUrl(existingJob.Url), crmProfile?.PrimaryName ?? effectiveCompany, effectiveTitle)
+                              : null);
+
+                    string? customCvHtmlPath = privateAiWorkflow.FindCustomHtmlInFolder(archiveDir);
+                    string? jobPdfPath = privateAiWorkflow.FindJobPdfInFolder(archiveDir);
 
                     return new
                     {
                         isMatch = existingJob != null,
+                        cleanUrl = safeUrl,
                         hasEvaluation = hasText,
                         evaluationText = evalText,
                         currentPhase = phase,
@@ -504,6 +665,11 @@ namespace JobSniper
                         appliedSummary = appliedSummary,
                         archiveDir = archiveDir ?? "",
                         hasArchive = !string.IsNullOrEmpty(archiveDir),
+                        hasCustomCvHtml = !string.IsNullOrEmpty(customCvHtmlPath),
+                        customCvHtmlName = !string.IsNullOrEmpty(customCvHtmlPath) ? Path.GetFileName(customCvHtmlPath) : "",
+                        hasJobPdf = !string.IsNullOrEmpty(jobPdfPath),
+                        jobPdfName = !string.IsNullOrEmpty(jobPdfPath) ? Path.GetFileName(jobPdfPath) : "",
+                        jobPdfPath = jobPdfPath ?? "",
                         activeCvDir = activeCvDir,
                         availableCvs = availableCvs
                     };
@@ -513,15 +679,11 @@ namespace JobSniper
             // 4. 1-KLIK ZÁPIS ODESLANÉ PŘIHLÁŠKY DO CRM + ARCHIVACE DO 02_Odeslano_AI3
             _browserBridge.OnLogApplication = (req) =>
             {
-                string safeUrl = string.IsNullOrWhiteSpace(req.Url) ? "" : req.Url.Split('#')[0].Trim();
+                string safeUrl = CleanJobUrl(req.Url);
 
                 return Application.Current.Dispatcher.Invoke<object>(() =>
                 {
-                    JobOffer? existingJob = string.IsNullOrWhiteSpace(safeUrl)
-                        ? null
-                        : DatabaseOfJobs.FirstOrDefault(job =>
-                            (!string.IsNullOrWhiteSpace(job.PairingUrl) && job.PairingUrl.StartsWith(safeUrl, StringComparison.OrdinalIgnoreCase)) ||
-                            (!string.IsNullOrWhiteSpace(job.Url) && job.Url.StartsWith(safeUrl, StringComparison.OrdinalIgnoreCase)));
+                    JobOffer? existingJob = FindJobByUrl(safeUrl);
 
                     string companyName = (req.Company ?? "").Trim();
                     if (string.IsNullOrWhiteSpace(companyName) ||
@@ -599,6 +761,12 @@ namespace JobSniper
                     {
                         existingJob.CrmCompanyId = profile.CrmId;
                         existingJob.CrmReputation = profile.Reputation;
+                        if (string.IsNullOrWhiteSpace(existingJob.PairingUrl) &&
+                            !string.IsNullOrWhiteSpace(safeUrl) &&
+                            NormalizeUrlForComparison(existingJob.Url) != NormalizeUrlForComparison(safeUrl))
+                        {
+                            existingJob.PairingUrl = safeUrl;
+                        }
                         if (existingJob.Status == 0 || existingJob.Status == 4)
                         {
                             existingJob.Status = 1;
@@ -699,63 +867,160 @@ namespace JobSniper
                 });
             };
 
-            // 5. OTEVŘENÍ SLOŽKY / OZNAČENÍ PDF NEBO ZKOPÍROVÁNÍ CESTY K CV
-            _browserBridge.OnOpenCv = (cvId, mode) => privateAiWorkflow.OpenOrCopyCvFile(cvId, mode);
+            // 5. OTEVŘENÍ SLOŽKY / OZNAČENÍ PDF NEBO ZKOPÍROVÁNÍ CESTY K CV (prioritně ze složky firmy/pozice)
+            _browserBridge.OnOpenCv = (req) =>
+            {
+                string safeUrl = CleanJobUrl(req.Url);
+                var resolved = Application.Current.Dispatcher.Invoke(() =>
+                {
+                    var existingJob = FindJobByUrl(safeUrl);
+                    string company = (req.Company ?? "").Trim();
+                    if (string.IsNullOrWhiteSpace(company) || company.Equals("Neznámá firma", StringComparison.OrdinalIgnoreCase))
+                        company = existingJob?.Company ?? "Neznámá firma";
+                    string title = string.IsNullOrWhiteSpace(req.Title) ? (existingJob?.Title ?? "") : req.Title.Trim();
+
+                    CompanyProfile? crmProfile = null;
+                    if (!string.IsNullOrWhiteSpace(existingJob?.CrmCompanyId) && existingJob.CrmCompanyId != "NONE")
+                        crmProfile = CrmProfiles.FirstOrDefault(p => p.CrmId == existingJob.CrmCompanyId);
+                    if (crmProfile == null && !string.IsNullOrWhiteSpace(company) && !company.Equals("Neznámá firma", StringComparison.OrdinalIgnoreCase))
+                        crmProfile = CrmProfiles.FirstOrDefault(p => p.Aliases != null && p.Aliases.Any(a => IsCompanyMatch(a, company)));
+
+                    return (
+                        Company: crmProfile?.PrimaryName ?? company,
+                        Title: title,
+                        FallbackUrl: existingJob != null ? CleanJobUrl(existingJob.Url) : null
+                    );
+                });
+
+                req.Url = safeUrl;
+                req.Company = resolved.Company;
+                req.Title = resolved.Title;
+                return privateAiWorkflow.OpenOrCopyCvFile(req, resolved.FallbackUrl);
+            };
+
+            // 5b. EXPORT ZVOLENÉHO NEBO UPRAVENÉHO CV DO KLIKATELNÉHO PDF PŘÍMO DO SLOŽKY FIRMY/POZICE
+            _browserBridge.OnExportCvPdf = (req) =>
+            {
+                string safeUrl = CleanJobUrl(req.Url);
+                var resolved = Application.Current.Dispatcher.Invoke(() =>
+                {
+                    var existingJob = FindJobByUrl(safeUrl);
+                    string company = (req.Company ?? "").Trim();
+                    if (string.IsNullOrWhiteSpace(company) || company.Equals("Neznámá firma", StringComparison.OrdinalIgnoreCase))
+                        company = existingJob?.Company ?? "Neznámá firma";
+                    string title = string.IsNullOrWhiteSpace(req.Title) ? (existingJob?.Title ?? "Neznámá pozice") : req.Title.Trim();
+
+                    CompanyProfile? crmProfile = null;
+                    if (!string.IsNullOrWhiteSpace(existingJob?.CrmCompanyId) && existingJob.CrmCompanyId != "NONE")
+                        crmProfile = CrmProfiles.FirstOrDefault(p => p.CrmId == existingJob.CrmCompanyId);
+                    if (crmProfile == null && !string.IsNullOrWhiteSpace(company) && !company.Equals("Neznámá firma", StringComparison.OrdinalIgnoreCase))
+                        crmProfile = CrmProfiles.FirstOrDefault(p => p.Aliases != null && p.Aliases.Any(a => IsCompanyMatch(a, company)));
+
+                    return (
+                        Company: crmProfile?.PrimaryName ?? company,
+                        Title: title,
+                        FallbackUrl: existingJob != null ? CleanJobUrl(existingJob.Url) : null
+                    );
+                });
+
+                req.Url = safeUrl;
+                req.Company = resolved.Company;
+                req.Title = resolved.Title;
+
+                object result = privateAiWorkflow.ExportJobCvToPdf(req, resolved.FallbackUrl);
+                Application.Current.Dispatcher.Invoke(() => LogToConsole($"[PDF Export] {req.Company} — {req.Title} ({req.CvId})"));
+                return result;
+            };
 
             // 6. OTEVŘENÍ ARCHIVNÍ SLOŽKY INZERÁTU
-            _browserBridge.OnOpenArchive = (url, company, title) => privateAiWorkflow.OpenArchiveFolder(url, company, title);
+            _browserBridge.OnOpenArchive = (url, company, title) =>
+            {
+                string safeUrl = CleanJobUrl(url);
+                return privateAiWorkflow.OpenArchiveFolder(safeUrl, company, title);
+            };
 
             _browserBridge.OnDeleteEvaluation = (url) =>
             {
-                if (string.IsNullOrWhiteSpace(url)) return;
-
-                string safeUrl = url.Split('#')[0];
-
-                Application.Current.Dispatcher.InvokeAsync(() =>
+                string safeUrl = CleanJobUrl(url);
+                if (string.IsNullOrWhiteSpace(safeUrl))
                 {
-                    var existingJob = DatabaseOfJobs.FirstOrDefault(job =>
-                        (job.PairingUrl != null && job.PairingUrl.StartsWith(safeUrl)) ||
-                        (job.Url != null && job.Url.StartsWith(safeUrl)));
+                    return new { success = false, message = "Nebyla předána URL inzerátu." };
+                }
+
+                return Application.Current.Dispatcher.Invoke<object>(() =>
+                {
+                    var existingJob = FindJobByUrl(safeUrl);
 
                     if (existingJob != null)
                     {
-                        _evaluationRepo.DeleteEvaluation(existingJob.JobId);
+                        _evaluationRepo?.DeleteEvaluation(existingJob.JobId);
                         existingJob.Evaluation = null;
 
                         LogToConsole($"[AI Agent] Evaluation deleted for job: {existingJob.Title}");
-                        CollectionViewSource.GetDefaultView(DatabaseOfJobs).Refresh();
+                        CollectionViewSource.GetDefaultView(DatabaseOfJobs)?.Refresh();
+                        return new { success = true, status = "success", jobTitle = existingJob.Title };
                     }
                     else
                     {
                         LogToConsole($"[Delete Rejected] URL not found: {safeUrl}. Cannot delete evaluation.");
+                        return new
+                        {
+                            success = false,
+                            notFound = true,
+                            suggestedPairingUrl = safeUrl,
+                            message = "Inzerát nebyl v databázi nalezen! Zkontroluj 'Pairing URL' v JobSniperu."
+                        };
                     }
                 });
             };
 
             _browserBridge.OnSaveEvaluation = (url, evalText) =>
             {
-                if (string.IsNullOrWhiteSpace(url)) return;
-
-                string safeUrl = url.Split('#')[0];
-
-                Application.Current.Dispatcher.InvokeAsync(() =>
+                string safeUrl = CleanJobUrl(url);
+                if (string.IsNullOrWhiteSpace(safeUrl))
                 {
-                    var existingJob = DatabaseOfJobs.FirstOrDefault(job =>
-                        (job.PairingUrl != null && job.PairingUrl.StartsWith(safeUrl)) ||
-                        (job.Url != null && job.Url.StartsWith(safeUrl)));
+                    return new { success = false, message = "Nebyla předána URL inzerátu." };
+                }
+
+                if (string.IsNullOrWhiteSpace(evalText))
+                {
+                    return new { success = false, message = "Text posudku je prázdný." };
+                }
+
+                return Application.Current.Dispatcher.Invoke<object>(() =>
+                {
+                    var existingJob = FindJobByUrl(safeUrl);
 
                     if (existingJob != null)
                     {
-                        _evaluationRepo.AddOrUpdateEvaluation(existingJob.JobId, evalText);
-                        existingJob.Evaluation = _evaluationRepo.GetEvaluation(existingJob.JobId);
+                        _evaluationRepo?.AddOrUpdateEvaluation(existingJob.JobId, evalText);
+                        existingJob.Evaluation = _evaluationRepo?.GetEvaluation(existingJob.JobId);
                         privateAiWorkflow.SaveEvaluationToArchiveIfExists(safeUrl, existingJob.Company, existingJob.Title, evalText);
+                        if (!string.IsNullOrWhiteSpace(existingJob.Url))
+                        {
+                            privateAiWorkflow.SaveEvaluationToArchiveIfExists(CleanJobUrl(existingJob.Url), existingJob.Company, existingJob.Title, evalText);
+                        }
 
                         LogToConsole($"[AI Agent] Evaluation successfully saved for job: {existingJob.Title}");
-                        CollectionViewSource.GetDefaultView(DatabaseOfJobs).Refresh();
+                        CollectionViewSource.GetDefaultView(DatabaseOfJobs)?.Refresh();
+                        return new
+                        {
+                            success = true,
+                            status = "success",
+                            jobTitle = existingJob.Title,
+                            company = existingJob.Company
+                        };
                     }
                     else
                     {
                         LogToConsole($"[Save Rejected] Cannot save AI evaluation. URL not found. If this is a redirect, please set the 'Pairing URL' in CRM to: {safeUrl}");
+                        return new
+                        {
+                            success = false,
+                            notFound = true,
+                            suggestedPairingUrl = safeUrl,
+                            message = "Inzerát nebyl v databázi nalezen! Zkontroluj nebo nastav 'Pairing URL' v JobSniperu."
+                        };
                     }
                 });
             };
