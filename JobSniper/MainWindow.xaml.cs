@@ -347,16 +347,17 @@ namespace JobSniper
                 return new { success = true, status = "processing" };
             };
 
-            // 2. HLAVNÍ WORKFLOW (SCHRÁNKA A SLOŽKY)
-            // Měníme na OnDataReceivedAsync, abychom mohli vracet odpověď!
+            // 2. HLAVNÍ WORKFLOW (LEAN SCHRÁNKA A VOLITELNÉ SLOŽKY)
+            var privateAiWorkflow = new PrivateAiWorkflow();
+
             _browserBridge.OnDataReceivedAsync = (url, text, companyName, jobTitle) =>
             {
                 if (string.IsNullOrWhiteSpace(url))
                 {
-                    LogToConsole("[Workflow Rejected] Received a request without a URL! Nothing to pair with.");
+                    LogToConsole("[Workflow Rejected] Received a request without a URL!");
                     return new { success = false, message = "No URL provided." };
                 }
-                
+
                 companyName = companyName?.Trim();
                 jobTitle = jobTitle?.Trim();
                 string safeUrl = url.Split('#')[0];
@@ -367,42 +368,41 @@ namespace JobSniper
                         (job.PairingUrl != null && job.PairingUrl.Contains(safeUrl)) ||
                         (job.Url != null && job.Url.Contains(safeUrl)));
                 });
-                if (existingOffer == null)
-                {
-                    Application.Current.Dispatcher.Invoke(() => LogToConsole($"[Workflow Rejected] Job not found in DB. Please set the 'Pairing URL' to: {safeUrl}"));
-                    return new { success = false, message = "Not found in DB. Check 'Pairing URL'." };
-                }
+
                 Application.Current.Dispatcher.Invoke(() =>
                 {
                     companyName = companyName?.Trim();
                     jobTitle = jobTitle?.Trim();
 
-                    if (string.IsNullOrWhiteSpace(companyName) ||
-                        companyName.Equals("Neznámá firma", StringComparison.OrdinalIgnoreCase) ||
-                        companyName.Equals("Neznama firma", StringComparison.OrdinalIgnoreCase))
+                    if (existingOffer != null)
                     {
-                        companyName = existingOffer.Company;
-                        LogToConsole("[System] Doplněn chybějící název firmy z lokální DB.");
-                    }
-
-                    if (string.IsNullOrWhiteSpace(jobTitle))
-                        jobTitle = existingOffer.Title;
-
-                    if (string.IsNullOrWhiteSpace(text))
-                    {
-                        var eval = _evaluationRepo.GetEvaluation(existingOffer.JobId);
-                        if (eval != null && !string.IsNullOrWhiteSpace(eval.EvaluatedJobDescription))
+                        if (string.IsNullOrWhiteSpace(companyName) ||
+                            companyName.Equals("Neznámá firma", StringComparison.OrdinalIgnoreCase) ||
+                            companyName.Equals("Neznama firma", StringComparison.OrdinalIgnoreCase))
                         {
-                            text = eval.EvaluatedJobDescription;
-                            LogToConsole("[System] Doplněn chybějící text inzerátu z lokální zálohy hodnocení.");
+                            companyName = existingOffer.Company;
+                            LogToConsole("[System] Doplněn chybějící název firmy z lokální DB.");
+                        }
+
+                        if (string.IsNullOrWhiteSpace(jobTitle))
+                            jobTitle = existingOffer.Title;
+
+                        if (string.IsNullOrWhiteSpace(text))
+                        {
+                            var eval = _evaluationRepo?.GetEvaluation(existingOffer.JobId);
+                            if (eval != null && !string.IsNullOrWhiteSpace(eval.EvaluatedJobDescription))
+                            {
+                                text = eval.EvaluatedJobDescription;
+                                LogToConsole("[System] Doplněn chybějící text inzerátu z lokální zálohy hodnocení.");
+                            }
                         }
                     }
 
-                    companyName = string.IsNullOrWhiteSpace(companyName) ? "Neznama_Firma" : companyName;
-                    jobTitle = string.IsNullOrWhiteSpace(jobTitle) ? "Neznama_Pozice" : jobTitle;
+                    companyName = string.IsNullOrWhiteSpace(companyName) ? "Neznámá firma" : companyName;
+                    jobTitle = string.IsNullOrWhiteSpace(jobTitle) ? "Neznámá pozice" : jobTitle;
                     text = text ?? string.Empty;
 
-                    LogToConsole($"[Browser] Received data for position: {jobTitle} at company {companyName}");
+                    LogToConsole($"[Browser] Akce pro pozici: {jobTitle} ({companyName})");
 
                     foreach (var plugin in _webPlugins)
                     {
@@ -410,66 +410,300 @@ namespace JobSniper
                     }
                 });
 
-                return new { success = true };
+                string profilePath = privateAiWorkflow.ResolveMasterProfilePath();
+                return new
+                {
+                    success = true,
+                    profileSource = Path.GetFileName(profilePath)
+                };
             };
-            var privateAiWorkflow = new PrivateAiWorkflow();
-            _browserBridge.OnCheckUrl = (url) =>
+
+            // 3. KONTROLA URL + CRM RADAR + DOSTUPNÁ CV (V2)
+            _browserBridge.OnCheckUrlV2 = (url, browserCompany, browserTitle) =>
             {
-                Debug.WriteLine("OnCheckUrl: " + url);
-
-                object parsedProfiles = new object[0]; 
-                string profilesPath = @"X:\00 Dokumenty\- Kariera_a_CV\00_Master\profiles.json";
-
-                if (System.IO.File.Exists(profilesPath))
-                {
-                    try
-                    {
-                        string profilesJson = System.IO.File.ReadAllText(profilesPath);
-                        parsedProfiles = System.Text.Json.JsonSerializer.Deserialize<object>(profilesJson);
-                    }
-                    catch (Exception ex)
-                    {
-                        Debug.WriteLine($"Chyba čtení profiles.json: {ex.Message}");
-                    }
-                }
-                // --------------------------------------------------------------------------
-
-                if (string.IsNullOrWhiteSpace(url))
-                {
-                    return new { isMatch = false, currentPhase = 0, profiles = parsedProfiles };
-                }
-
-                string safeUrl = url.Split('#')[0];
-
-                int phase = privateAiWorkflow.GetWorkflowState(safeUrl);
+                string safeUrl = string.IsNullOrWhiteSpace(url) ? "" : url.Split('#')[0].Trim();
+                int phase = string.IsNullOrWhiteSpace(safeUrl) ? 0 : privateAiWorkflow.GetWorkflowState(safeUrl);
+                var availableCvs = privateAiWorkflow.GetAvailableCvs();
+                string activeCvDir = privateAiWorkflow.ResolveActiveCvDir();
 
                 return Application.Current.Dispatcher.Invoke<object>(() =>
                 {
-                    var existingJob = DatabaseOfJobs.FirstOrDefault(job =>
-                        (job.PairingUrl != null && job.PairingUrl.StartsWith(safeUrl)) ||
-                        (job.Url != null && job.Url.StartsWith(safeUrl)));
+                    JobOffer? existingJob = string.IsNullOrWhiteSpace(safeUrl)
+                        ? null
+                        : DatabaseOfJobs.FirstOrDefault(job =>
+                            (!string.IsNullOrWhiteSpace(job.PairingUrl) && job.PairingUrl.StartsWith(safeUrl, StringComparison.OrdinalIgnoreCase)) ||
+                            (!string.IsNullOrWhiteSpace(job.Url) && job.Url.StartsWith(safeUrl, StringComparison.OrdinalIgnoreCase)));
 
                     bool hasText = false;
                     string evalText = "";
 
-                    if (existingJob != null)
+                    if (existingJob != null && _evaluationRepo != null)
                     {
                         var eval = _evaluationRepo.GetEvaluation(existingJob.JobId);
                         hasText = !string.IsNullOrWhiteSpace(eval?.FullCoachText);
-                        evalText = hasText ? eval.FullCoachText : "";
+                        evalText = hasText ? eval!.FullCoachText : "";
                     }
 
-             
+                    string effectiveCompany = !string.IsNullOrWhiteSpace(existingJob?.Company)
+                        ? existingJob.Company
+                        : (browserCompany ?? "").Trim();
+
+                    string effectiveTitle = !string.IsNullOrWhiteSpace(browserTitle)
+                        ? browserTitle.Trim()
+                        : (existingJob?.Title ?? "");
+
+                    CompanyProfile? crmProfile = null;
+                    if (!string.IsNullOrWhiteSpace(existingJob?.CrmCompanyId) && existingJob.CrmCompanyId != "NONE")
+                    {
+                        crmProfile = CrmProfiles.FirstOrDefault(p => p.CrmId == existingJob.CrmCompanyId);
+                    }
+                    if (crmProfile == null && !string.IsNullOrWhiteSpace(effectiveCompany) &&
+                        !effectiveCompany.Equals("Neznámá firma", StringComparison.OrdinalIgnoreCase))
+                    {
+                        crmProfile = CrmProfiles.FirstOrDefault(p =>
+                            p.Aliases != null && p.Aliases.Any(a => IsCompanyMatch(a, effectiveCompany)));
+                    }
+
+                    bool isBlacklisted = (!string.IsNullOrWhiteSpace(effectiveCompany) && IsCompanyBlacklisted(effectiveCompany)) ||
+                                         (crmProfile?.Aliases?.Any(a => IsCompanyBlacklisted(a)) ?? false);
+
+                    string crmHistory = crmProfile?.InteractionHistory ?? "";
+                    bool alreadyApplied = false;
+                    string appliedSummary = "";
+
+                    if (!string.IsNullOrWhiteSpace(crmHistory))
+                    {
+                        var lines = crmHistory.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+                        string? matchLine = lines.FirstOrDefault(l =>
+                            (!string.IsNullOrWhiteSpace(safeUrl) && l.Contains(safeUrl, StringComparison.OrdinalIgnoreCase)) ||
+                            (!string.IsNullOrWhiteSpace(effectiveTitle) && l.Contains($"Odpovězeno na: {effectiveTitle}", StringComparison.OrdinalIgnoreCase)));
+
+                        if (matchLine != null)
+                        {
+                            alreadyApplied = true;
+                            appliedSummary = matchLine;
+                        }
+                    }
+
+                    string? archiveDir = string.IsNullOrWhiteSpace(safeUrl)
+                        ? null
+                        : privateAiWorkflow.FindFolderForJob(safeUrl, effectiveCompany, effectiveTitle);
+
                     return new
                     {
                         isMatch = existingJob != null,
                         hasEvaluation = hasText,
                         evaluationText = evalText,
                         currentPhase = phase,
-                        profiles = parsedProfiles 
+                        crmFound = crmProfile != null,
+                        crmCompanyName = crmProfile?.PrimaryName ?? effectiveCompany,
+                        crmReputation = crmProfile?.Reputation ?? 0,
+                        isBlacklisted = isBlacklisted,
+                        crmHistory = crmHistory,
+                        alreadyApplied = alreadyApplied,
+                        appliedSummary = appliedSummary,
+                        archiveDir = archiveDir ?? "",
+                        hasArchive = !string.IsNullOrEmpty(archiveDir),
+                        activeCvDir = activeCvDir,
+                        availableCvs = availableCvs
                     };
                 });
             };
+
+            // 4. 1-KLIK ZÁPIS ODESLANÉ PŘIHLÁŠKY DO CRM + ARCHIVACE DO 02_Odeslano_AI3
+            _browserBridge.OnLogApplication = (req) =>
+            {
+                string safeUrl = string.IsNullOrWhiteSpace(req.Url) ? "" : req.Url.Split('#')[0].Trim();
+
+                return Application.Current.Dispatcher.Invoke<object>(() =>
+                {
+                    JobOffer? existingJob = string.IsNullOrWhiteSpace(safeUrl)
+                        ? null
+                        : DatabaseOfJobs.FirstOrDefault(job =>
+                            (!string.IsNullOrWhiteSpace(job.PairingUrl) && job.PairingUrl.StartsWith(safeUrl, StringComparison.OrdinalIgnoreCase)) ||
+                            (!string.IsNullOrWhiteSpace(job.Url) && job.Url.StartsWith(safeUrl, StringComparison.OrdinalIgnoreCase)));
+
+                    string companyName = (req.Company ?? "").Trim();
+                    if (string.IsNullOrWhiteSpace(companyName) ||
+                        companyName.Equals("Neznámá firma", StringComparison.OrdinalIgnoreCase))
+                    {
+                        companyName = existingJob?.Company ?? "Neznámá firma";
+                    }
+
+                    string jobTitle = (req.Title ?? "").Trim();
+                    if (string.IsNullOrWhiteSpace(jobTitle))
+                    {
+                        jobTitle = existingJob?.Title ?? "Neznámá pozice";
+                    }
+
+                    CompanyProfile? profile = null;
+                    if (!string.IsNullOrWhiteSpace(existingJob?.CrmCompanyId) && existingJob.CrmCompanyId != "NONE")
+                    {
+                        profile = CrmProfiles.FirstOrDefault(p => p.CrmId == existingJob.CrmCompanyId);
+                    }
+                    if (profile == null)
+                    {
+                        profile = CrmProfiles.FirstOrDefault(p =>
+                            p.Aliases != null && p.Aliases.Any(a => IsCompanyMatch(a, companyName)));
+                    }
+
+                    bool isNewProfile = false;
+                    if (profile == null)
+                    {
+                        profile = new CompanyProfile
+                        {
+                            CrmId = Guid.NewGuid().ToString("N").Substring(0, 8),
+                            Aliases = new List<string> { companyName },
+                            Reputation = 1, // Modrá = u firmy existuje historie
+                            Potential = 0,
+                            InteractionHistory = ""
+                        };
+                        CrmProfiles.Add(profile);
+                        isNewProfile = true;
+                    }
+                    else if (profile.Reputation == 0)
+                    {
+                        // Pokud byla firma bez barvy (neutrální), automaticky ji posuneme na modrou (má historii)
+                        // Varování (2) nikdy nepřepisujeme!
+                        profile.Reputation = 1;
+                    }
+
+                    string today = DateTime.Now.ToString("dd.MM.yyyy");
+                    string cvText = !string.IsNullOrWhiteSpace(req.CvLabel)
+                        ? req.CvLabel.Trim()
+                        : privateAiWorkflow.GetCvLabel(req.CvId);
+                    string noteTrimmed = (req.Note ?? "").Trim();
+                    string notePart = !string.IsNullOrWhiteSpace(noteTrimmed) ? $" | Poznámka: {noteTrimmed}" : "";
+
+                    string logLine = $"[{today}] Odpovězeno na: {jobTitle} | CV: {cvText}{notePart}";
+                    if (!string.IsNullOrWhiteSpace(safeUrl))
+                    {
+                        logLine += $" | {safeUrl}";
+                    }
+
+                    string existingHistory = profile.InteractionHistory ?? "";
+                    bool duplicateToday = existingHistory.Contains($"[{today}] Odpovězeno na: {jobTitle}", StringComparison.OrdinalIgnoreCase)
+                                          && string.IsNullOrWhiteSpace(noteTrimmed);
+
+                    if (!duplicateToday)
+                    {
+                        profile.InteractionHistory = string.IsNullOrWhiteSpace(existingHistory)
+                            ? logLine
+                            : $"{logLine}{Environment.NewLine}{existingHistory}";
+                    }
+
+                    profile.LastInteraction = DateTime.Now;
+
+                    // Propojit nebo založit inzerát v databázi a přesunout ho do ⭐ Opportunities (Status = 1)
+                    if (existingJob != null)
+                    {
+                        existingJob.CrmCompanyId = profile.CrmId;
+                        existingJob.CrmReputation = profile.Reputation;
+                        if (existingJob.Status == 0 || existingJob.Status == 4)
+                        {
+                            existingJob.Status = 1;
+                        }
+                    }
+                    else if (!string.IsNullOrWhiteSpace(safeUrl))
+                    {
+                        string portal = "Web";
+                        if (Uri.TryCreate(safeUrl, UriKind.Absolute, out var parsedUri) && !string.IsNullOrWhiteSpace(parsedUri.Host))
+                        {
+                            portal = parsedUri.Host.Replace("www.", "", StringComparison.OrdinalIgnoreCase);
+                        }
+
+                        existingJob = new JobOffer
+                        {
+                            Id = DatabaseOfJobs.Count > 0 ? DatabaseOfJobs.Max(j => j.Id) + 1 : 1,
+                            Title = jobTitle,
+                            Company = companyName,
+                            Url = safeUrl,
+                            PairingUrl = safeUrl,
+                            PortalName = portal,
+                            Status = 1,
+                            CrmCompanyId = profile.CrmId,
+                            CrmReputation = profile.Reputation,
+                            DateScraped = DateTime.Now,
+                            LastSeen = DateTime.Now
+                        };
+                        DatabaseOfJobs.Insert(0, existingJob);
+                    }
+
+                    // Vždy propíšeme aktuální CRM reputaci (např. nově Modrá = 1) na všechny inzeráty téhle firmy
+                    foreach (var j in DatabaseOfJobs)
+                    {
+                        if (j.CrmCompanyId == profile.CrmId ||
+                            (profile.Aliases != null && profile.Aliases.Any(a => IsCompanyMatch(a, j.Company))) ||
+                            IsCompanyMatch(companyName, j.Company))
+                        {
+                            j.CrmCompanyId = profile.CrmId;
+                            j.CrmReputation = profile.Reputation;
+                        }
+                    }
+
+                    // Auto-archive job description, sent CV copy, and AI evaluation into the per-company archive folder
+                    string evalTextForArchive = "";
+                    if (existingJob != null && _evaluationRepo != null)
+                    {
+                        var savedEval = _evaluationRepo.GetEvaluation(existingJob.JobId);
+                        if (!string.IsNullOrWhiteSpace(savedEval?.FullCoachText))
+                            evalTextForArchive = savedEval.FullCoachText;
+                    }
+
+                    string archiveDir = "";
+                    string copiedCvName = "";
+                    bool copiedPdf = false;
+                    try
+                    {
+                        var archived = privateAiWorkflow.ArchiveApplication(
+                            safeUrl,
+                            profile.PrimaryName,
+                            jobTitle,
+                            req.CvId,
+                            cvText,
+                            noteTrimmed,
+                            req.JobText ?? "",
+                            evalTextForArchive);
+                        archiveDir = archived.FolderPath;
+                        copiedCvName = archived.CopiedCvName;
+                        copiedPdf = archived.CopiedPdf;
+                    }
+                    catch (Exception ex)
+                    {
+                        LogToConsole($"[Archive Warning] Could not save application archive folder: {ex.Message}");
+                    }
+
+                    SaveCrm();
+                    RefreshCrmCache();
+                    SaveJobs();
+                    CollectionViewSource.GetDefaultView(DatabaseOfJobs)?.Refresh();
+                    CollectionViewSource.GetDefaultView(CrmProfiles)?.Refresh();
+                    UpdateDashboardCounters();
+
+                    LogToConsole($"[CRM 1-Klik] {(duplicateToday ? "Již zapsáno dnes" : "Zapsána odpověď")}: {companyName} — {jobTitle} ({cvText}) | Archiv: {archiveDir}");
+                    System.Media.SystemSounds.Asterisk.Play();
+
+                    return new
+                    {
+                        success = true,
+                        alreadyLogged = duplicateToday,
+                        isNewCompany = isNewProfile,
+                        companyName = profile.PrimaryName,
+                        crmReputation = profile.Reputation,
+                        logEntry = logLine,
+                        crmHistory = profile.InteractionHistory,
+                        archiveDir = archiveDir,
+                        copiedCvName = copiedCvName,
+                        copiedPdf = copiedPdf
+                    };
+                });
+            };
+
+            // 5. OTEVŘENÍ SLOŽKY / OZNAČENÍ PDF NEBO ZKOPÍROVÁNÍ CESTY K CV
+            _browserBridge.OnOpenCv = (cvId, mode) => privateAiWorkflow.OpenOrCopyCvFile(cvId, mode);
+
+            // 6. OTEVŘENÍ ARCHIVNÍ SLOŽKY INZERÁTU
+            _browserBridge.OnOpenArchive = (url, company, title) => privateAiWorkflow.OpenArchiveFolder(url, company, title);
 
             _browserBridge.OnDeleteEvaluation = (url) =>
             {
@@ -514,6 +748,7 @@ namespace JobSniper
                     {
                         _evaluationRepo.AddOrUpdateEvaluation(existingJob.JobId, evalText);
                         existingJob.Evaluation = _evaluationRepo.GetEvaluation(existingJob.JobId);
+                        privateAiWorkflow.SaveEvaluationToArchiveIfExists(safeUrl, existingJob.Company, existingJob.Title, evalText);
 
                         LogToConsole($"[AI Agent] Evaluation successfully saved for job: {existingJob.Title}");
                         CollectionViewSource.GetDefaultView(DatabaseOfJobs).Refresh();

@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Text;
@@ -10,27 +11,45 @@ namespace JobSniper.Plugins
     // Class for passing data from the web to our application
     public class JobDataEventArgs : EventArgs
     {
-        public string Url { get; set; }
-        public string JobText { get; set; }
-        public string CompanyName { get; set; }
-        public string JobTitle { get; set; }
+        public string Url { get; set; } = "";
+        public string JobText { get; set; } = "";
+        public string CompanyName { get; set; } = "";
+        public string JobTitle { get; set; } = "";
+    }
+
+    public class LogApplicationRequest
+    {
+        public string Url { get; set; } = "";
+        public string Company { get; set; } = "";
+        public string Title { get; set; } = "";
+        public string CvId { get; set; } = "";
+        public string CvLabel { get; set; } = "";
+        public string Note { get; set; } = "";
+        public string JobText { get; set; } = "";
     }
 
     public class BrowserBridge
     {
         public Action<string>? OnLogRequested;
-        private HttpListener _listener;
+        private readonly HttpListener _listener;
         private bool _isRunning = false;
         public readonly int _port;
 
         public event EventHandler<JobDataEventArgs>? OnDataReceived;
 
-        public Func<string, object>? OnCheckUrl; // Nyní vrací object, který zaserilizujeme do JSONu
+        // Legacy + V2 delegates
+        public Func<string, object>? OnCheckUrl;
+        public Func<string, string, string, object>? OnCheckUrlV2;
         public Action<string, string>? OnSaveEvaluation;
-        public Action<string>? OnDeleteEvaluation; // Nový delegát pro smazání
-
+        public Action<string>? OnDeleteEvaluation;
         public Func<string, string, object>? OnLocalEvaluationRequested;
         public Func<string, string, string, string, object>? OnDataReceivedAsync;
+
+        // New Lean Workflow delegates
+        public Func<LogApplicationRequest, object>? OnLogApplication;
+        public Func<string, string, object>? OnOpenCv;
+        public Func<string, string, string, object>? OnOpenArchive;
+
         public BrowserBridge(int port = 55055)
         {
             _port = port;
@@ -74,7 +93,7 @@ namespace JobSniper.Plugins
                 try
                 {
                     var context = _listener.GetContext();
-                    ProcessRequest(context);
+                    Task.Run(() => ProcessRequest(context));
                 }
                 catch (HttpListenerException)
                 {
@@ -87,13 +106,20 @@ namespace JobSniper.Plugins
             }
         }
 
+        private static string GetJsonString(JsonElement root, string propName)
+        {
+            if (root.TryGetProperty(propName, out var el) && el.ValueKind == JsonValueKind.String)
+                return el.GetString() ?? "";
+            return "";
+        }
+
         private void ProcessRequest(HttpListenerContext context)
         {
             var request = context.Request;
             var response = context.Response;
 
             response.AppendHeader("Access-Control-Allow-Origin", "*");
-            response.AppendHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+            response.AppendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
             response.AppendHeader("Access-Control-Allow-Headers", "Content-Type");
 
             if (request.HttpMethod == "OPTIONS")
@@ -103,92 +129,145 @@ namespace JobSniper.Plugins
                 return;
             }
 
+            string absolutePath = request.Url?.AbsolutePath.TrimEnd('/') ?? "";
+
+            // Healthcheck endpoint
+            if (request.HttpMethod == "GET" && absolutePath.EndsWith("/ping"))
+            {
+                SendJsonResponse(response, 200, "{\"running\":true,\"version\":\"2.0\"}");
+                return;
+            }
+
             if (request.HttpMethod == "POST")
             {
                 try
                 {
                     using var reader = new StreamReader(request.InputStream, request.ContentEncoding ?? Encoding.UTF8);
                     string json = reader.ReadToEnd();
-                    using JsonDocument doc = JsonDocument.Parse(json);
+                    using JsonDocument doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(json) ? "{}" : json);
                     var root = doc.RootElement;
 
-                    string absolutePath = request.Url?.AbsolutePath.TrimEnd('/') ?? "";
-                    OnLogRequested?.Invoke($"HTTP Request received on path: {absolutePath}");
-                    // ROUTA 1: Kontrola URL
+                    OnLogRequested?.Invoke($"[Bridge] POST {absolutePath}");
+
+                    // ROUTA 1: Kontrola URL + CRM stav + dostupná CV
                     if (absolutePath.EndsWith("/check-url"))
                     {
-                        string url = root.TryGetProperty("url", out var urlEl) ? urlEl.GetString() ?? "" : "";
+                        string url = GetJsonString(root, "url");
+                        string company = GetJsonString(root, "company");
+                        string title = GetJsonString(root, "title");
 
-                        // Získáme komplexní odpověď (isMatch, hasEvaluation, evaluationText)
-                        object result = OnCheckUrl?.Invoke(url) ?? new { isMatch = false };
+                        object result = OnCheckUrlV2 != null
+                            ? OnCheckUrlV2.Invoke(url, company, title)
+                            : (OnCheckUrl?.Invoke(url) ?? new { isMatch = false });
 
-                        string jsonResponse = JsonSerializer.Serialize(result);
-                        SendJsonResponse(response, 200, jsonResponse);
+                        SendJsonResponse(response, 200, JsonSerializer.Serialize(result));
                     }
-                    // ROUTA 2: Uložení AI Hodnocení
+                    // ROUTA 2: 1-klik zápis odeslané přihlášky do CRM + archivace
+                    else if (absolutePath.EndsWith("/log-application"))
+                    {
+                        var req = new LogApplicationRequest
+                        {
+                            Url = GetJsonString(root, "url"),
+                            Company = GetJsonString(root, "company"),
+                            Title = GetJsonString(root, "title"),
+                            CvId = GetJsonString(root, "cvId"),
+                            CvLabel = GetJsonString(root, "cvLabel"),
+                            Note = GetJsonString(root, "note"),
+                            JobText = GetJsonString(root, "jobText")
+                        };
+
+                        if (OnLogApplication != null)
+                        {
+                            object result = OnLogApplication.Invoke(req);
+                            SendObjectWithStatus(response, result);
+                        }
+                        else
+                        {
+                            SendJsonResponse(response, 500, "{\"success\":false,\"message\":\"CRM log handler není připojen.\"}");
+                        }
+                    }
+                    // ROUTA 2b: Otevřít archivní složku inzerátu v 02_Odeslano_AI3
+                    else if (absolutePath.EndsWith("/open-archive"))
+                    {
+                        string url = GetJsonString(root, "url");
+                        string company = GetJsonString(root, "company");
+                        string title = GetJsonString(root, "title");
+
+                        if (OnOpenArchive != null)
+                        {
+                            object result = OnOpenArchive.Invoke(url, company, title);
+                            SendObjectWithStatus(response, result);
+                        }
+                        else
+                        {
+                            SendJsonResponse(response, 500, "{\"success\":false,\"message\":\"OpenArchive handler není připojen.\"}");
+                        }
+                    }
+                    // ROUTA 3: Otevřít složku / označit PDF soubor nebo zkopírovat cestu CV
+                    else if (absolutePath.EndsWith("/open-cv"))
+                    {
+                        string cvId = GetJsonString(root, "cvId");
+                        string mode = GetJsonString(root, "mode");
+                        if (string.IsNullOrWhiteSpace(mode)) mode = "select";
+
+                        if (OnOpenCv != null)
+                        {
+                            object result = OnOpenCv.Invoke(cvId, mode);
+                            SendObjectWithStatus(response, result);
+                        }
+                        else
+                        {
+                            SendJsonResponse(response, 500, "{\"success\":false,\"message\":\"OpenCv handler není připojen.\"}");
+                        }
+                    }
+                    // ROUTA 4: Uložení AI Hodnocení
                     else if (absolutePath.EndsWith("/save-eval"))
                     {
-                        string url = root.TryGetProperty("url", out var urlEl) ? urlEl.GetString() ?? "" : "";
-                        string evalText = root.TryGetProperty("evaluationText", out var evalEl) ? evalEl.GetString() ?? "" : "";
+                        string url = GetJsonString(root, "url");
+                        string evalText = GetJsonString(root, "evaluationText");
 
                         OnSaveEvaluation?.Invoke(url, evalText);
-                        SendJsonResponse(response, 200, "{\"status\":\"success\"}");
+                        SendJsonResponse(response, 200, "{\"success\":true,\"status\":\"success\"}");
                     }
-                    // ROUTA 3: Smazání AI Hodnocení
+                    // ROUTA 5: Smazání AI Hodnocení
                     else if (absolutePath.EndsWith("/delete-eval"))
                     {
-                        string url = root.TryGetProperty("url", out var urlEl) ? urlEl.GetString() ?? "" : "";
+                        string url = GetJsonString(root, "url");
 
                         OnDeleteEvaluation?.Invoke(url);
-                        SendJsonResponse(response, 200, "{\"status\":\"success\"}");
+                        SendJsonResponse(response, 200, "{\"success\":true,\"status\":\"success\"}");
                     }
-                    // ROUTA 4 (NOVÁ): Spuštění lokálního AI (LM Studio)
-                    // ROUTA 4: Spuštění lokálního AI (LM Studio)
+                    // ROUTA 6: Spuštění lokálního AI (LM Studio)
                     else if (absolutePath.EndsWith("/local-eval"))
                     {
-                        string url = root.TryGetProperty("url", out var urlEl) ? urlEl.GetString() ?? "" : "";
-                        string text = root.TryGetProperty("text", out var textEl) ? textEl.GetString() ?? "" : "";
+                        string url = GetJsonString(root, "url");
+                        string text = GetJsonString(root, "text");
 
                         if (OnLocalEvaluationRequested != null)
                         {
                             object result = OnLocalEvaluationRequested.Invoke(url, text);
-                            string jsonResponse = JsonSerializer.Serialize(result);
-
-                            // Pokud C# vrátil success: false, pošleme HTTP 400, aby to chytil .catch() v JS
-                            var dictResult = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(jsonResponse);
-                            int statusCode = (dictResult != null && dictResult.ContainsKey("success") && dictResult["success"].GetBoolean() == false) ? 400 : 200;
-
-                            //OnLogRequested?.Invoke($"ROUTA 4.1");
-                            SendJsonResponse(response, statusCode, jsonResponse);
+                            SendObjectWithStatus(response, result);
                         }
                         else
                         {
-                            //OnLogRequested?.Invoke($"ROUTA 4.2");
-                            SendJsonResponse(response, 500, "{\"success\":false, \"message\":\"Backend did not handle the request.\"}");
+                            SendJsonResponse(response, 500, "{\"success\":false,\"message\":\"Backend did not handle the request.\"}");
                         }
                     }
-                    // ROUTA 5: Původní scrapování (Fallback) a Tvorba složek
+                    // ROUTA 7: Hlavní akce workflow (lean_analyze, coach, custom_cv, ...)
                     else
                     {
-                        string url = root.TryGetProperty("url", out var urlEl) ? urlEl.GetString() ?? "" : "";
-                        string text = root.TryGetProperty("text", out var textEl) ? textEl.GetString() ?? "" : "";
-                        string company = root.TryGetProperty("company", out var compEl) ? compEl.GetString() ?? "" : "";
-                        string title = root.TryGetProperty("title", out var titleEl) ? titleEl.GetString() ?? "" : "";
+                        string url = GetJsonString(root, "url");
+                        string text = GetJsonString(root, "text");
+                        string company = GetJsonString(root, "company");
+                        string title = GetJsonString(root, "title");
 
                         if (OnDataReceivedAsync != null)
                         {
                             object result = OnDataReceivedAsync.Invoke(url, text, company, title);
-                            string jsonResponse = JsonSerializer.Serialize(result);
-
-                            var dictResult = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(jsonResponse);
-                            int statusCode = (dictResult != null && dictResult.ContainsKey("success") && dictResult["success"].GetBoolean() == false) ? 400 : 200;
-                            //OnLogRequested?.Invoke($"ROUTA 5.1");
-                            SendJsonResponse(response, statusCode, jsonResponse);
+                            SendObjectWithStatus(response, result);
                         }
                         else
                         {
-                            //OnLogRequested?.Invoke($"ROUTA 5.2");
-                            // Původní fallback pro jistotu
                             var args = new JobDataEventArgs { Url = url, JobText = text, CompanyName = company, JobTitle = title };
                             OnDataReceived?.Invoke(this, args);
                             SendJsonResponse(response, 200, "{\"success\":true}");
@@ -197,8 +276,8 @@ namespace JobSniper.Plugins
                 }
                 catch (Exception ex)
                 {
-                    //OnLogRequested?.Invoke($"ROUTA 6");
-                    SendJsonResponse(response, 500, $"{{\"status\":\"error\", \"message\":\"{ex.Message}\"}}");
+                    string safeError = JsonSerializer.Serialize(new { success = false, status = "error", message = ex.Message });
+                    SendJsonResponse(response, 500, safeError);
                 }
             }
             else
@@ -207,10 +286,32 @@ namespace JobSniper.Plugins
                 response.Close();
             }
         }
+
+        private void SendObjectWithStatus(HttpListenerResponse response, object result)
+        {
+            string jsonResponse = JsonSerializer.Serialize(result);
+            int statusCode = 200;
+            try
+            {
+                using var doc = JsonDocument.Parse(jsonResponse);
+                if (doc.RootElement.TryGetProperty("success", out var successProp) &&
+                    successProp.ValueKind == JsonValueKind.False)
+                {
+                    statusCode = 400;
+                }
+            }
+            catch
+            {
+                // Ignore parse fallback
+            }
+
+            SendJsonResponse(response, statusCode, jsonResponse);
+        }
+
         private void SendJsonResponse(HttpListenerResponse response, int statusCode, string jsonBody)
         {
             response.StatusCode = statusCode;
-            response.ContentType = "application/json";
+            response.ContentType = "application/json; charset=utf-8";
             byte[] buffer = Encoding.UTF8.GetBytes(jsonBody);
             response.ContentLength64 = buffer.Length;
             response.OutputStream.Write(buffer, 0, buffer.Length);
