@@ -31,6 +31,7 @@ namespace JobSniper
         private string? _cachedProfileSummary = null;
         private System.Windows.Threading.DispatcherTimer? _searchTimer;
         private List<Plugins.IWebActionPlugin> _webPlugins = new List<Plugins.IWebActionPlugin>();
+        private PrivateAiWorkflow? _privateAiWorkflow;
         private Plugins.BrowserBridge? _browserBridge;
         private int? _currentFilterStatus = null;
         private bool _isShowingDuplicates = false;
@@ -100,6 +101,189 @@ namespace JobSniper
             if (openFileDialog.ShowDialog() == true)
             {
                 TxtCvPath.Text = openFileDialog.FileName;
+            }
+        }
+
+        private void LoadWorkflowConfig()
+        {
+            var cfg = WorkflowConfigStore.Reload();
+            TxtCareerRootDir.Text = cfg.CareerRootDir;
+            TxtActiveCvDir.Text = cfg.ActiveCvDirOverride;
+            TxtArchiveDir.Text = cfg.ArchiveDirOverride;
+            TxtMasterProfilePath.Text = cfg.MasterProfilePathOverride;
+            TxtCvFileFilter.Text = cfg.CvFileNameFilter;
+            TxtExportFilePrefix.Text = cfg.ExportFilePrefix;
+            RefreshWorkflowStatusPreview();
+        }
+
+        private WorkflowConfig BuildWorkflowConfigFromUi()
+        {
+            return new WorkflowConfig
+            {
+                CareerRootDir = TxtCareerRootDir.Text.Trim(),
+                ActiveCvDirOverride = TxtActiveCvDir.Text.Trim(),
+                ArchiveDirOverride = TxtArchiveDir.Text.Trim(),
+                MasterProfilePathOverride = TxtMasterProfilePath.Text.Trim(),
+                CvFileNameFilter = TxtCvFileFilter.Text.Trim(),
+                ExportFilePrefix = TxtExportFilePrefix.Text.Trim()
+            };
+        }
+
+        private void RefreshWorkflowStatusPreview()
+        {
+            if (TxtWorkflowStatus == null) return;
+
+            var wf = _privateAiWorkflow ?? new PrivateAiWorkflow();
+            string activeDir = wf.ResolveActiveCvDir();
+            bool activeExists = !string.IsNullOrWhiteSpace(activeDir) && Directory.Exists(activeDir);
+            string archiveDir = wf.ResolveOutDirBase();
+            string masterPath = wf.ResolveMasterProfilePath();
+            bool masterExists = !string.IsNullOrWhiteSpace(masterPath) && File.Exists(masterPath);
+            var cvs = wf.GetAvailableCvs();
+            wf.LoadCvCatalog(out string? catalogLoadedFrom);
+
+            string activeStatus = string.IsNullOrWhiteSpace(activeDir)
+                ? "⚠️ Není nastaveno (vyber Career Root nebo Active CV Folder)"
+                : activeExists
+                    ? $"✅ {activeDir}"
+                    : $"⚠️ Nenalezeno: {activeDir}";
+
+            string masterStatus = masterExists
+                ? $"✅ {Path.GetFileName(masterPath)}"
+                : (string.IsNullOrWhiteSpace(masterPath) ? "⚠️ nenastaveno" : $"⚠️ nenalezeno ({masterPath})");
+
+            string cvListSummary = cvs.Count > 0
+                ? string.Join(", ", cvs.Select(c => $"{c.Icon} {c.Label} [{c.Id}]"))
+                : "žádná CV nebyla nalezena";
+
+            string catalogInfo = !string.IsNullOrEmpty(catalogLoadedFrom)
+                ? $"✅ {catalogLoadedFrom}"
+                : "ℹ️ zatím bez cv_catalog.json (použita auto-detekce názvů)";
+
+            TxtWorkflowStatus.Text =
+                $"Active CV: {activeStatus}\n" +
+                $"Archiv: {archiveDir}   |   Master profile: {masterStatus}\n" +
+                $"Nalezená CV ({cvs.Count}): {cvListSummary}\n" +
+                $"Katalog metadat: {catalogInfo}";
+        }
+
+        private void BtnSaveWorkflowConfig_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                var cfg = BuildWorkflowConfigFromUi();
+                WorkflowConfigStore.Save(cfg);
+                RefreshWorkflowStatusPreview();
+
+                var wf = _privateAiWorkflow ?? new PrivateAiWorkflow();
+                var cvs = wf.GetAvailableCvs();
+                LogToConsole($"[Settings] Workflow nastavení uloženo do {WorkflowConfigStore.ConfigFilePath} (nalezeno {cvs.Count} CV).");
+
+                MessageBox.Show(
+                    $"Nastavení uloženo do:\n{WorkflowConfigStore.ConfigFilePath}\n\nNalezeno CV: {cvs.Count}\nZměna se v Chrome doplňku projeví okamžitě po kliknutí na ↻.",
+                    "Workflow Settings Saved",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Nepodařilo se uložit nastavení:\n{ex.Message}", "Chyba", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private void BtnRescanCvs_Click(object sender, RoutedEventArgs e)
+        {
+            WorkflowConfigStore.Reload();
+            RefreshWorkflowStatusPreview();
+            var wf = _privateAiWorkflow ?? new PrivateAiWorkflow();
+            LogToConsole($"[Settings] Rescan CV dokončen: nalezeno {wf.GetAvailableCvs().Count} CV.");
+        }
+
+        private void BtnSyncCvCatalog_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                // Uložíme aktuální hodnoty z polí, aby synchronizace běžela nad čerstvě vybranou složkou
+                WorkflowConfigStore.Save(BuildWorkflowConfigFromUi());
+
+                var wf = _privateAiWorkflow ?? new PrivateAiWorkflow();
+                var res = wf.SyncOrCreateCvCatalog();
+                RefreshWorkflowStatusPreview();
+
+                if (!res.Success)
+                {
+                    MessageBox.Show(res.Message, "Sync cv_catalog.json", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+
+                LogToConsole($"[Settings] {res.Message} ({res.CatalogPath})");
+
+                Process.Start(new ProcessStartInfo(res.CatalogPath)
+                {
+                    UseShellExecute = true
+                });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Chyba při synchronizaci cv_catalog.json:\n{ex.Message}", "Chyba", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private static string? BrowseForFolder(string title, string currentPath)
+        {
+            var dialog = new OpenFolderDialog
+            {
+                Title = title
+            };
+            if (!string.IsNullOrWhiteSpace(currentPath) && Directory.Exists(currentPath))
+            {
+                dialog.InitialDirectory = currentPath;
+            }
+
+            return dialog.ShowDialog() == true ? dialog.FolderName : null;
+        }
+
+        private void BtnBrowseCareerRoot_Click(object sender, RoutedEventArgs e)
+        {
+            string? picked = BrowseForFolder("Vyber kořenovou složku kariéry (např. Kariera_a_CV)", TxtCareerRootDir.Text.Trim());
+            if (!string.IsNullOrEmpty(picked))
+                TxtCareerRootDir.Text = picked;
+        }
+
+        private void BtnBrowseActiveCvDir_Click(object sender, RoutedEventArgs e)
+        {
+            string initial = !string.IsNullOrWhiteSpace(TxtActiveCvDir.Text) ? TxtActiveCvDir.Text.Trim() : TxtCareerRootDir.Text.Trim();
+            string? picked = BrowseForFolder("Vyber složku s aktivními CV (.html / .pdf)", initial);
+            if (!string.IsNullOrEmpty(picked))
+                TxtActiveCvDir.Text = picked;
+        }
+
+        private void BtnBrowseArchiveDir_Click(object sender, RoutedEventArgs e)
+        {
+            string initial = !string.IsNullOrWhiteSpace(TxtArchiveDir.Text) ? TxtArchiveDir.Text.Trim() : TxtCareerRootDir.Text.Trim();
+            string? picked = BrowseForFolder("Vyber archivní složku pro odeslané přihlášky", initial);
+            if (!string.IsNullOrEmpty(picked))
+                TxtArchiveDir.Text = picked;
+        }
+
+        private void BtnBrowseMasterProfile_Click(object sender, RoutedEventArgs e)
+        {
+            var openFileDialog = new OpenFileDialog
+            {
+                Title = "Vyber Master Profile (.md / .txt)",
+                Filter = "Markdown & Text (*.md;*.txt)|*.md;*.txt|All files (*.*)|*.*"
+            };
+
+            string current = TxtMasterProfilePath.Text.Trim();
+            string? initialDir = !string.IsNullOrWhiteSpace(current) ? Path.GetDirectoryName(current) : TxtCareerRootDir.Text.Trim();
+            if (!string.IsNullOrWhiteSpace(initialDir) && Directory.Exists(initialDir))
+            {
+                openFileDialog.InitialDirectory = initialDir;
+            }
+
+            if (openFileDialog.ShowDialog() == true)
+            {
+                TxtMasterProfilePath.Text = openFileDialog.FileName;
             }
         }
         public MainWindow()
@@ -494,7 +678,8 @@ namespace JobSniper
             };
 
             // 2. HLAVNÍ WORKFLOW (LEAN SCHRÁNKA A VOLITELNÉ SLOŽKY)
-            var privateAiWorkflow = new PrivateAiWorkflow();
+            _privateAiWorkflow = _webPlugins.OfType<PrivateAiWorkflow>().FirstOrDefault() ?? new PrivateAiWorkflow();
+            var privateAiWorkflow = _privateAiWorkflow;
 
             _browserBridge.OnDataReceivedAsync = (url, text, companyName, jobTitle) =>
             {
@@ -578,6 +763,9 @@ namespace JobSniper
                 int phase = string.IsNullOrWhiteSpace(safeUrl) ? 0 : privateAiWorkflow.GetWorkflowState(safeUrl);
                 var availableCvs = privateAiWorkflow.GetAvailableCvs();
                 string activeCvDir = privateAiWorkflow.ResolveActiveCvDir();
+                bool activeCvDirExists = !string.IsNullOrWhiteSpace(activeCvDir) && Directory.Exists(activeCvDir);
+                string defaultQuickReply = privateAiWorkflow.GetDefaultQuickReply();
+                string cvCatalogPath = privateAiWorkflow.ResolveCvCatalogPath();
 
                 return Application.Current.Dispatcher.Invoke<object>(() =>
                 {
@@ -671,6 +859,9 @@ namespace JobSniper
                         jobPdfName = !string.IsNullOrEmpty(jobPdfPath) ? Path.GetFileName(jobPdfPath) : "",
                         jobPdfPath = jobPdfPath ?? "",
                         activeCvDir = activeCvDir,
+                        activeCvDirExists = activeCvDirExists,
+                        cvCatalogPath = cvCatalogPath,
+                        defaultQuickReply = defaultQuickReply,
                         availableCvs = availableCvs
                     };
                 });
@@ -1185,6 +1376,7 @@ namespace JobSniper
             RefreshUrlList();
             LoadKeywords();
             LoadAiConfig();
+            LoadWorkflowConfig();
             DataGridJobs.ItemsSource = DatabaseOfJobs;
 
             UpdateDashboardCounters();
@@ -1442,7 +1634,11 @@ namespace JobSniper
             UpdateKeywordChips(); // TOTO JSME PŘIDALI
         }
         private void BtnDuplicity_Click(object sender, RoutedEventArgs e) => SetView(GridTridicka, BtnDuplicity, "🔁 Session Duplicates", null, true);
-        private void BtnSettings_Click(object sender, RoutedEventArgs e) => SetView(GridSettings, BtnSettings);
+        private void BtnSettings_Click(object sender, RoutedEventArgs e)
+        {
+            SetView(GridSettings, BtnSettings);
+            RefreshWorkflowStatusPreview();
+        }
 
         // >>> OPRAVA: Metoda pro přiřazení ID k úplně novým inzerátům ze scraperu
         private void AssignCrmData(JobOffer job)

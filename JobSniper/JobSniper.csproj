@@ -39,4 +39,9 @@
       <LastGenOutput>Resources.Designer.cs</LastGenOutput>
     </EmbeddedResource>
   </ItemGroup>
+
+  <ItemGroup Condition="Exists('Private\cv_catalog.json')">
+    <None Remove="Private\cv_catalog.json" />
+    <None Include="Private\cv_catalog.json" TargetPath="Data\cv_catalog.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>
